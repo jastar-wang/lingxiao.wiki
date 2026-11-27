@@ -1,8 +1,6 @@
 # Redis 与事件
 
-Lingxiao 复用 `jefw` 的 `RedisUtil`，并补充 Redis Key 过期事件。防重复提交和微信 `access_token` 缓存也依赖 Redis。
-
-## 基础配置
+凌霄引入 Redisson Starter，并直接使用 jefw 的缓存、分布式锁和键过期事件。要使用这些功能，先在 `application.yml` 指定 Redis 连接。
 
 ```yaml
 spring:
@@ -15,70 +13,60 @@ spring:
       timeout: 3s
 ```
 
-连接成功后，可按 `jefw` 的接口使用 `RedisUtil`。完整 API 见 [jefw GitHub Wiki](https://github.com/jastar-wang/jefw/wiki)。
+## 写入有有效期的缓存
 
-## Key 过期事件
-
-Lingxiao 会创建 Redis 消息监听容器，并把 Redis 的 Key 过期消息发布为 Spring 事件 `RedisKeyExpiredEvent`。
-
-监听示例：
+`RedisUtil` 随 Spring 应用初始化后，业务方法可按键读写。下面将订单状态缓存 60 秒，再按字符串读回。
 
 ```java
-@Component
-public class OrderTimeoutListener {
-    @EventListener
-    public void onRedisKeyExpired(RedisKeyExpiredEvent event) {
-        String key = event.getKey();
-        String channel = event.getChannel();
-        if (key.startsWith("order:pay:")) {
-            // 查询订单状态，再执行超时关闭
-        }
+import com.jastarwang.jefw.redis.RedisUtil;
+
+String key = "order:status:" + orderNo;
+RedisUtil.set(key, "待支付", 60);
+String status = RedisUtil.get(key, String.class);
+```
+
+键已过期或不存在时，上面的 `get` 返回 `null`。缓存读写和分布式锁的完整用法见 [jefw Redis 与分布式锁](https://github.com/jastar-wang/jefw/wiki/03Redis与分布式锁)。
+
+## 在键过期时处理订单
+
+过期通知需要 Redis 服务端和应用分别开启。先在 Redis 配置中启用过期键事件，例如 `notify-keyspace-events Ex`。如果已有通知配置，在原值中保留其他业务需要的标记。托管 Redis 可通过实例参数配置。
+
+应用默认关闭订阅。在 `application.yml` 中将订阅打开。
+
+```yaml
+jefw:
+  redis:
+    expiration:
+      enabled: true
+```
+
+在 Spring 管理的 Bean 中监听 `RedisKeyExpiredEvent`。例如应用为待支付订单写入一个形如 `order:pay:1001` 的限时键，下面的方法在收到通知后按订单号核对并关闭仍待支付的订单。示例中的 `orderService` 由应用提供。
+
+```java
+import com.jastarwang.jefw.redis.event.RedisKeyExpiredEvent;
+import org.springframework.context.event.EventListener;
+
+@EventListener
+public void onRedisKeyExpired(RedisKeyExpiredEvent event) {
+    String prefix = "order:pay:";
+    if (event.key().startsWith(prefix)) {
+        orderService.closeIfUnpaid(event.key().substring(prefix.length()));
     }
 }
 ```
 
-事件字段：
+监听器订阅 `__keyevent@*__:expired`，覆盖该连接上所有逻辑库的过期频道。`event.key()` 是过期键名，`event.channel()` 包含逻辑库编号，例如 `__keyevent@0__:expired`。需要区分库时，同时检查频道。此时键已过期，用键名定位订单，再从数据库读取最新状态。
 
-| 字段 | 说明 |
+过期通知可能延迟，应用离线时也可能漏收，多个在线实例还可能同时处理同一个键。关单等业务应在数据库中检查订单状态、保证重复处理安全，并用定时扫描等机制补处理遗漏记录。
+
+## 哪些功能依赖 Redis
+
+| 场景 | 条件 |
 | --- | --- |
-| `key` | 已过期的 Redis Key |
-| `channel` | Redis 发布该消息的频道 |
+| 使用 `RedisUtil` 缓存 | `jefw.redis.cache.enabled` 默认开启，需要可用的 Redis 连接 |
+| 使用 `DistributedLock` | `jefw.redis.lock.enabled` 默认开启，默认实现需要 `RedissonClient` |
+| 订阅键过期事件 | 单独设置 `jefw.redis.expiration.enabled=true`，需要 `RedisConnectionFactory` 和服务端通知 |
+| 防重复提交 | 只在调用注解方法时使用 `StringRedisTemplate`，可单独关闭 jefw 缓存 |
+| 微信小程序取手机号 | 需要 `RedisUtil` 缓存访问令牌。小程序登录、公众号网页授权可以单独使用 |
 
-Redis 默认可能不发送 Keyspace 通知。需要在 Redis 服务端启用过期事件，例如：
-
-```text
-notify-keyspace-events Ex
-```
-
-具体设置方式取决于 Redis 的部署环境；托管 Redis 应在控制台修改参数。修改后先在测试环境验证。
-
-## 可靠性边界
-
-Redis Key 过期通知属于即时消息，不是可靠队列：
-
-- 应用离线时可能错过事件。
-- 集群、故障转移和配置变更可能影响通知。
-- 过期时间到达与消息实际发出之间可能有延迟。
-
-因此，关单、释放库存等关键业务应额外使用定时补偿、延迟队列或数据库扫描。事件处理器也应先检查当前业务状态并保证幂等。
-
-## 与其他功能的关系
-
-| 功能 | Redis 不可用时 |
-| --- | --- |
-| 普通数据访问、异常、邮件 | 不依赖 Redis，可独立使用 |
-| `@RequestRepeatLimit` | 无 `RedisUtil` Bean 时切面不会创建；运行中断连会导致 Redis 操作失败 |
-| `WeixinDevService` | 无法正常缓存和取得 `access_token` |
-| `RedisKeyExpiredEvent` | 无法接收事件 |
-
-不需要 Redis 时，建议同时关闭防重复提交，且不要启用微信服务：
-
-```yaml
-jefw:
-  lingxiao:
-    request:
-      repeat-limit:
-        enabled: false
-  weixin:
-    enabled: false
-```
+**应用完全不用 Redis 时**，在 `spring.autoconfigure.exclude` 中加入 `org.redisson.spring.starter.RedissonAutoConfigurationV2`，跳过启动时创建 Redisson 客户端。只关闭 `jefw.redis.cache.enabled` 仍会初始化客户端。完整配置见[快速开始](01快速开始)。
